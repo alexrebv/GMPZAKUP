@@ -222,10 +222,11 @@ async function карточкиПоРазмерам() {
  * из справочника карточек. Тот же справочник нужен остаткам ВБ, и он
  * кэшируется, так что лишнего обхода не будет.
  */
-const ВОЗВРАТЫ_ВБ = '/api/v1/analytics/goods-return';
+const ВОЗВРАТЫ_ВБ = '/api/analytics/v1/item-returns';
 const ЛИСТ_ВОЗВРАТОВ_ВБ = 'FBS Возвраты';
 const ОКНО_ВОЗВРАТОВ = 30;      // суток в одном запросе, предел метода — 31
 const ОКОН_МАКСИМУМ = 24;       // два года: дальше прогон растянется на полчаса
+const ПАЧКА_ВОЗВРАТОВ_ВБ = 1000;
 
 const датаВБ = (д) => локальныйISO(д).slice(0, 10);
 
@@ -238,8 +239,7 @@ export async function wbВозвратыСтроки(задача) {
   }
 
   const поБаркоду = await карточкиПоБаркоду();
-  const собрано = [];
-  const виденные = new Set();
+  const собрано = new Map();
   let окон = 0;
 
   for (let окноС = new Date(с); окноС.getTime() <= по.getTime();) {
@@ -251,38 +251,51 @@ export async function wbВозвратыСтроки(задача) {
       окноС.getTime() + (ОКНО_ВОЗВРАТОВ - 1) * 24 * 3600 * 1000, по.getTime()));
     окон += 1;
 
-    // один запрос в минуту, и это предел на весь аккаунт
-    await неЧаще('wb-возвраты', подставной(WB_АНАЛИТИКА) ? 0 : 61000);
-    const ответ = await аналитика(
-      `${ВОЗВРАТЫ_ВБ}?dateFrom=${датаВБ(окноС)}&dateTo=${датаВБ(окноПо)}`);
-    const отчёт = ответ?.report ?? ответ?.data?.report;
-    if (!Array.isArray(отчёт)) {
-      // пустое тело или ответ чужой формы. Счесть это «возвратов нет» значило бы
-      // записать успешный прогон там, где отчёта не было вовсе
-      throw new Error(`WB возвраты: метод ответил без отчёта за `
-        + `${датаВБ(окноС)} — ${датаВБ(окноПо)}`);
-    }
-
-    for (const в of отчёт) {
-      const ключ = `${в.srid ?? ''}|${в.barcode ?? ''}`;
-      if (виденные.has(ключ)) continue;
-      виденные.add(ключ);
-      собрано.push(в);
+    const от = датаВБ(окноС);
+    const до = датаВБ(окноПо);
+    // У API dateFrom строго раньше dateTo. Для одного дня захватываем предыдущий
+    // день и отбрасываем его записи по дате заказа на возврат.
+    const началоЗапроса = от === до ? датаВБ(new Date(окноС.getTime() - 86400000)) : от;
+    for (const status of ['active', 'archive']) {
+      let offset = 0;
+      let всего = 0;
+      do {
+        await неЧаще('wb-возвраты', подставной(WB_АНАЛИТИКА) ? 0 : 61000);
+        const параметры = new URLSearchParams({
+          dateFrom: началоЗапроса, dateTo: до, status, limit: ПАЧКА_ВОЗВРАТОВ_ВБ, offset,
+        });
+        const ответ = await аналитика(`${ВОЗВРАТЫ_ВБ}?${параметры}`, null,
+          { пауза: 61000, безДанных: { count: 0, report: [] } });
+        const { count, report } = ответ ?? {};
+        if (!Array.isArray(report) || !Number.isSafeInteger(count) || count < 0) {
+          throw new Error(`WB возвраты: метод ответил без отчёта за ${от} — ${до}`);
+        }
+        if (offset > count || (!report.length && offset < count) || offset + report.length > count) {
+          throw new Error(`WB возвраты: неполная страница ${status} за ${от} — ${до}, offset ${offset}`);
+        }
+        for (const в of report) {
+          if (от === до && !String(в.orderDt ?? '').startsWith(от)) continue;
+          const ключ = `${в.srid ?? ''}|${в.sku ?? ''}`;
+          собрано.set(ключ, { возврат: в, активен: status === 'active' });
+        }
+        offset += report.length;
+        всего = count;
+      } while (offset < всего);
     }
     окноС = new Date(окноПо.getTime() + 24 * 3600 * 1000);
   }
 
   const отметка = вТаблицу(new Date());
-  const строки = собрано.map((в) => {
-    const баркод = String(в.barcode ?? '');
+  const строки = [...собрано.values()].map(({ возврат: в, активен }) => {
+    const баркод = String(в.sku ?? '');
     const к = поБаркоду.get(баркод) || {};
     return [
       String(в.srid ?? ''), в.orderId ?? '-',
       текстом(баркод), текстом(к.артикул) || '-', в.nmId ?? '-',
       текстом(в.shkId), текстом(в.stickerId) || '-',
       в.subjectName || '-', в.brand || '-', текстом(в.techSize) || '-',
-      в.reason || '-', в.returnType || '-', в.status || '-',
-      Number(в.isStatusActive) ? 'да' : '-',
+      в.returnReason || '-', в.returnType || '-', в.returnStatus || '-',
+      активен ? 'да' : '-',
       вТаблицу(в.orderDt), вТаблицу(в.readyToReturnDt),
       вТаблицу(в.completedDt), вТаблицу(в.expiredDt),
       в.dstOfficeAddress || '-', в.dstOfficeId ?? '-',

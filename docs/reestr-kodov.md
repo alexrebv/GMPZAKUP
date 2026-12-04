@@ -43,7 +43,7 @@
 | `GET /api/v1/supplier/orders?dateFrom=…&flag=0` | статистика | Заказы ВБ FBO | `wb-ozon.js` |
 | `GET /api/v1/supplier/sales?dateFrom=…&flag=0` | статистика | признак выкупа | `wb-ozon.js` |
 | `POST /api/analytics/v1/stocks-report/wb-warehouses` | аналитика | FBO остатки ВБ | `wb-ozon.js` |
-| `GET /api/v1/analytics/goods-return?dateFrom=…&dateTo=…` | аналитика | FBS Возвраты | `wb-ozon.js` |
+| `GET /api/analytics/v1/item-returns?dateFrom=…&dateTo=…&status=…&limit=…&offset=…` | аналитика | FBS Возвраты | `wb-ozon.js` |
 | `POST /api/analytics/v1/order-feed` | аналитика | WB заказы проверка | `wb-ozon.js` |
 | `GET /api/v3/warehouses` | маркетплейс | склады FBS | `wb-ozon.js` |
 | `POST /api/v3/stocks/{складID}` | маркетплейс | FBS остатки ВБ | `wb-ozon.js` |

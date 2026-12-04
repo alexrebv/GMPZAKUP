@@ -522,7 +522,7 @@ export function пора(задача, когда = new Date()) {
 
 Запросы с повторами, даты, период, защита значений от Таблиц.
 
-Строк: 277
+Строк: 278
 
 ```js
 /** Запросы с повторами: маркетплейсы регулярно отдают 429 и пятисотки. */
@@ -536,7 +536,7 @@ const временный = (код) => ВРЕМЕННЫЕ.has(код) || код 
 export async function запрос(
   url,
   опции = {},
-  { имя = url, попыток = 5, пауза = 1000, таймаут = 120000 } = {},
+  { имя = url, попыток = 5, пауза = 1000, таймаут = 120000, безДанных = {} } = {},
 ) {
   let последняя;
   for (let n = 1; n <= попыток; n += 1) {
@@ -570,6 +570,7 @@ export async function запрос(
       await сон(пауза * n);
       continue;
     }
+    if (ответ.status === 204) return безДанных;
     if (!текст) return {};
     try {
       return JSON.parse(текст);
@@ -1150,7 +1151,7 @@ export async function снимокСоСтроки(лист, отСтроки, �
 
 Коннекторы Wildberries и Ozon.
 
-Строк: 1008
+Строк: 1021
 
 ```js
 import { сохранить } from './sheets.js';
@@ -1377,10 +1378,11 @@ async function карточкиПоРазмерам() {
  * из справочника карточек. Тот же справочник нужен остаткам ВБ, и он
  * кэшируется, так что лишнего обхода не будет.
  */
-const ВОЗВРАТЫ_ВБ = '/api/v1/analytics/goods-return';
+const ВОЗВРАТЫ_ВБ = '/api/analytics/v1/item-returns';
 const ЛИСТ_ВОЗВРАТОВ_ВБ = 'FBS Возвраты';
 const ОКНО_ВОЗВРАТОВ = 30;      // суток в одном запросе, предел метода — 31
 const ОКОН_МАКСИМУМ = 24;       // два года: дальше прогон растянется на полчаса
+const ПАЧКА_ВОЗВРАТОВ_ВБ = 1000;
 
 const датаВБ = (д) => локальныйISO(д).slice(0, 10);
 
@@ -1393,8 +1395,7 @@ export async function wbВозвратыСтроки(задача) {
   }
 
   const поБаркоду = await карточкиПоБаркоду();
-  const собрано = [];
-  const виденные = new Set();
+  const собрано = new Map();
   let окон = 0;
 
   for (let окноС = new Date(с); окноС.getTime() <= по.getTime();) {
@@ -1406,38 +1407,51 @@ export async function wbВозвратыСтроки(задача) {
       окноС.getTime() + (ОКНО_ВОЗВРАТОВ - 1) * 24 * 3600 * 1000, по.getTime()));
     окон += 1;
 
-    // один запрос в минуту, и это предел на весь аккаунт
-    await неЧаще('wb-возвраты', подставной(WB_АНАЛИТИКА) ? 0 : 61000);
-    const ответ = await аналитика(
-      `${ВОЗВРАТЫ_ВБ}?dateFrom=${датаВБ(окноС)}&dateTo=${датаВБ(окноПо)}`);
-    const отчёт = ответ?.report ?? ответ?.data?.report;
-    if (!Array.isArray(отчёт)) {
-      // пустое тело или ответ чужой формы. Счесть это «возвратов нет» значило бы
-      // записать успешный прогон там, где отчёта не было вовсе
-      throw new Error(`WB возвраты: метод ответил без отчёта за `
-        + `${датаВБ(окноС)} — ${датаВБ(окноПо)}`);
-    }
-
-    for (const в of отчёт) {
-      const ключ = `${в.srid ?? ''}|${в.barcode ?? ''}`;
-      if (виденные.has(ключ)) continue;
-      виденные.add(ключ);
-      собрано.push(в);
+    const от = датаВБ(окноС);
+    const до = датаВБ(окноПо);
+    // У API dateFrom строго раньше dateTo. Для одного дня захватываем предыдущий
+    // день и отбрасываем его записи по дате заказа на возврат.
+    const началоЗапроса = от === до ? датаВБ(new Date(окноС.getTime() - 86400000)) : от;
+    for (const status of ['active', 'archive']) {
+      let offset = 0;
+      let всего = 0;
+      do {
+        await неЧаще('wb-возвраты', подставной(WB_АНАЛИТИКА) ? 0 : 61000);
+        const параметры = new URLSearchParams({
+          dateFrom: началоЗапроса, dateTo: до, status, limit: ПАЧКА_ВОЗВРАТОВ_ВБ, offset,
+        });
+        const ответ = await аналитика(`${ВОЗВРАТЫ_ВБ}?${параметры}`, null,
+          { пауза: 61000, безДанных: { count: 0, report: [] } });
+        const { count, report } = ответ ?? {};
+        if (!Array.isArray(report) || !Number.isSafeInteger(count) || count < 0) {
+          throw new Error(`WB возвраты: метод ответил без отчёта за ${от} — ${до}`);
+        }
+        if (offset > count || (!report.length && offset < count) || offset + report.length > count) {
+          throw new Error(`WB возвраты: неполная страница ${status} за ${от} — ${до}, offset ${offset}`);
+        }
+        for (const в of report) {
+          if (от === до && !String(в.orderDt ?? '').startsWith(от)) continue;
+          const ключ = `${в.srid ?? ''}|${в.sku ?? ''}`;
+          собрано.set(ключ, { возврат: в, активен: status === 'active' });
+        }
+        offset += report.length;
+        всего = count;
+      } while (offset < всего);
     }
     окноС = new Date(окноПо.getTime() + 24 * 3600 * 1000);
   }
 
   const отметка = вТаблицу(new Date());
-  const строки = собрано.map((в) => {
-    const баркод = String(в.barcode ?? '');
+  const строки = [...собрано.values()].map(({ возврат: в, активен }) => {
+    const баркод = String(в.sku ?? '');
     const к = поБаркоду.get(баркод) || {};
     return [
       String(в.srid ?? ''), в.orderId ?? '-',
       текстом(баркод), текстом(к.артикул) || '-', в.nmId ?? '-',
       текстом(в.shkId), текстом(в.stickerId) || '-',
       в.subjectName || '-', в.brand || '-', текстом(в.techSize) || '-',
-      в.reason || '-', в.returnType || '-', в.status || '-',
-      Number(в.isStatusActive) ? 'да' : '-',
+      в.returnReason || '-', в.returnType || '-', в.returnStatus || '-',
+      активен ? 'да' : '-',
       вТаблицу(в.orderDt), вТаблицу(в.readyToReturnDt),
       вТаблицу(в.completedDt), вТаблицу(в.expiredDt),
       в.dstOfficeAddress || '-', в.dstOfficeId ?? '-',
@@ -3920,7 +3934,7 @@ test('без «С даты» ничего не считаем мимо пери�
 
 ## проба/возвраты-вб.test.js
 
-Строк: 123
+Строк: 154
 
 ```js
 import test from 'node:test';
@@ -3937,17 +3951,17 @@ const сутки = 24 * 3600 * 1000;
 function возврат(i, дата) {
   return {
     srid: `srid-${i}`, orderId: 100000 + i,
-    barcode: `468000000000${i % 3}`, nmId: 200000 + i,
+    sku: `468000000000${i % 3}`, nmId: 200000 + i,
     shkId: 17000000000 + i, stickerId: `4680${i}`,
     subjectName: 'Платье', brand: 'Марка', techSize: ['42', '12-31', '0042'][i % 3],
-    reason: 'Брак', returnType: 'Возврат', status: 'Выдан', isStatusActive: 1,
+    returnReason: 'Брак', returnType: 'Возврат', returnStatus: 'Готов к выдаче',
     orderDt: дата, readyToReturnDt: дата, completedDt: дата, expiredDt: дата,
     dstOfficeAddress: 'Москва, ПВЗ', dstOfficeId: 5000 + i,
   };
 }
 
 /** Поддельный сервис: держит предел в 31 день и отдаёт по возврату на окно. */
-function поддельныйВБ({ предел = 31, пустойОтвет = false } = {}) {
+function поддельныйВБ({ предел = 31, пустойОтвет = false, страницы = false } = {}) {
   const окна = [];
   const сервер = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
@@ -3958,17 +3972,29 @@ function поддельныйВБ({ предел = 31, пустойОтвет = 
         sizes: [{ chrtID: 1, skus: ['4680000000000'] }, { chrtID: 2, skus: ['4680000000001'] }],
       }], cursor: { total: 1 } }));
     }
+    assert.equal(req.method, 'GET');
+    assert.equal(u.pathname, '/api/analytics/v1/item-returns');
+    assert.equal(u.searchParams.get('limit'), '1000');
+    const status = u.searchParams.get('status');
+    const offset = Number(u.searchParams.get('offset'));
+    assert.ok(status === 'active' || status === 'archive');
+    if (status === 'archive' && !страницы) {
+      res.writeHead(204);
+      return res.end();
+    }
     const от = u.searchParams.get('dateFrom');
     const до = u.searchParams.get('dateTo');
     const дней = Math.round((new Date(до) - new Date(от)) / сутки) + 1;
-    окна.push({ от, до, дней });
+    окна.push({ от, до, дней, status, offset });
     if (дней > предел) {
       res.writeHead(400, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ title: 'too long', detail: `период ${дней} дней` }));
     }
     res.writeHead(200, { 'content-type': 'application/json' });
     if (пустойОтвет) return res.end('{}');
-    res.end(JSON.stringify({ report: [возврат(окна.length, `${от}T11:33:53`)] }));
+    const запись = возврат(окна.length, `${до}T11:33:53`);
+    if (status === 'archive') запись.returnStatus = 'Выдан';
+    res.end(JSON.stringify({ count: страницы ? 2 : 1, report: [запись] }));
   });
   return { сервер, окна };
 }
@@ -4010,6 +4036,15 @@ test('без «С даты» берём одно последнее окно', a
   assert.ok(окна[0].дней <= 31);
 });
 
+test('запрос за сегодня задаёт разные даты начала и конца', async () => {
+  const сегодня = new Date();
+  const сдаты = серийно(сегодня.getFullYear(), сегодня.getMonth() + 1, сегодня.getDate());
+  const { окна, строки } = await собрать({ сдаты });
+  assert.equal(окна.length, 1);
+  assert.equal(окна[0].дней, 2);
+  assert.equal(строки.length, 1);
+});
+
 test('артикул продавца подставляется из карточек и уходит текстом', async () => {
   const { строки, безКарточки } = await собрать({ сдаты: серийно(2026, 9, 1) });
   const свой = строки.find((р) => р[3] !== '-');
@@ -4033,8 +4068,18 @@ test('строка собрана по схеме', async () => {
   assert.equal(п.length, 21);
   assert.match(п[0], /^srid-/);
   assert.equal(п[13], 'да');                 // Активен
+  assert.equal(п[10], 'Брак');
+  assert.equal(п[12], 'Готов к выдаче');
   assert.match(п[14], /^\d{2}\.\d{2}\.\d{4}/); // Дата заказа
   assert.equal(п[18], 'Москва, ПВЗ');
+});
+
+test('выгружает все страницы активных и архивных возвратов', async () => {
+  const { окна, строки } = await собрать({}, { страницы: true });
+  assert.deepEqual(окна.map(({ status, offset }) => [status, offset]),
+    [['active', 0], ['active', 1], ['archive', 0], ['archive', 1]]);
+  assert.deepEqual(строки.map((р) => [р[12], р[13]]),
+    [['Готов к выдаче', 'да'], ['Готов к выдаче', 'да'], ['Выдан', '-'], ['Выдан', '-']]);
 });
 
 test('ответ без отчёта — ошибка, а не пустой успех', async () => {

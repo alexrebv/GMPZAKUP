@@ -12,17 +12,17 @@ const сутки = 24 * 3600 * 1000;
 function возврат(i, дата) {
   return {
     srid: `srid-${i}`, orderId: 100000 + i,
-    barcode: `468000000000${i % 3}`, nmId: 200000 + i,
+    sku: `468000000000${i % 3}`, nmId: 200000 + i,
     shkId: 17000000000 + i, stickerId: `4680${i}`,
     subjectName: 'Платье', brand: 'Марка', techSize: ['42', '12-31', '0042'][i % 3],
-    reason: 'Брак', returnType: 'Возврат', status: 'Выдан', isStatusActive: 1,
+    returnReason: 'Брак', returnType: 'Возврат', returnStatus: 'Готов к выдаче',
     orderDt: дата, readyToReturnDt: дата, completedDt: дата, expiredDt: дата,
     dstOfficeAddress: 'Москва, ПВЗ', dstOfficeId: 5000 + i,
   };
 }
 
 /** Поддельный сервис: держит предел в 31 день и отдаёт по возврату на окно. */
-function поддельныйВБ({ предел = 31, пустойОтвет = false } = {}) {
+function поддельныйВБ({ предел = 31, пустойОтвет = false, страницы = false } = {}) {
   const окна = [];
   const сервер = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
@@ -33,17 +33,29 @@ function поддельныйВБ({ предел = 31, пустойОтвет = 
         sizes: [{ chrtID: 1, skus: ['4680000000000'] }, { chrtID: 2, skus: ['4680000000001'] }],
       }], cursor: { total: 1 } }));
     }
+    assert.equal(req.method, 'GET');
+    assert.equal(u.pathname, '/api/analytics/v1/item-returns');
+    assert.equal(u.searchParams.get('limit'), '1000');
+    const status = u.searchParams.get('status');
+    const offset = Number(u.searchParams.get('offset'));
+    assert.ok(status === 'active' || status === 'archive');
+    if (status === 'archive' && !страницы) {
+      res.writeHead(204);
+      return res.end();
+    }
     const от = u.searchParams.get('dateFrom');
     const до = u.searchParams.get('dateTo');
     const дней = Math.round((new Date(до) - new Date(от)) / сутки) + 1;
-    окна.push({ от, до, дней });
+    окна.push({ от, до, дней, status, offset });
     if (дней > предел) {
       res.writeHead(400, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ title: 'too long', detail: `период ${дней} дней` }));
     }
     res.writeHead(200, { 'content-type': 'application/json' });
     if (пустойОтвет) return res.end('{}');
-    res.end(JSON.stringify({ report: [возврат(окна.length, `${от}T11:33:53`)] }));
+    const запись = возврат(окна.length, `${до}T11:33:53`);
+    if (status === 'archive') запись.returnStatus = 'Выдан';
+    res.end(JSON.stringify({ count: страницы ? 2 : 1, report: [запись] }));
   });
   return { сервер, окна };
 }
@@ -85,6 +97,15 @@ test('без «С даты» берём одно последнее окно', a
   assert.ok(окна[0].дней <= 31);
 });
 
+test('запрос за сегодня задаёт разные даты начала и конца', async () => {
+  const сегодня = new Date();
+  const сдаты = серийно(сегодня.getFullYear(), сегодня.getMonth() + 1, сегодня.getDate());
+  const { окна, строки } = await собрать({ сдаты });
+  assert.equal(окна.length, 1);
+  assert.equal(окна[0].дней, 2);
+  assert.equal(строки.length, 1);
+});
+
 test('артикул продавца подставляется из карточек и уходит текстом', async () => {
   const { строки, безКарточки } = await собрать({ сдаты: серийно(2026, 9, 1) });
   const свой = строки.find((р) => р[3] !== '-');
@@ -108,8 +129,18 @@ test('строка собрана по схеме', async () => {
   assert.equal(п.length, 21);
   assert.match(п[0], /^srid-/);
   assert.equal(п[13], 'да');                 // Активен
+  assert.equal(п[10], 'Брак');
+  assert.equal(п[12], 'Готов к выдаче');
   assert.match(п[14], /^\d{2}\.\d{2}\.\d{4}/); // Дата заказа
   assert.equal(п[18], 'Москва, ПВЗ');
+});
+
+test('выгружает все страницы активных и архивных возвратов', async () => {
+  const { окна, строки } = await собрать({}, { страницы: true });
+  assert.deepEqual(окна.map(({ status, offset }) => [status, offset]),
+    [['active', 0], ['active', 1], ['archive', 0], ['archive', 1]]);
+  assert.deepEqual(строки.map((р) => [р[12], р[13]]),
+    [['Готов к выдаче', 'да'], ['Готов к выдаче', 'да'], ['Выдан', '-'], ['Выдан', '-']]);
 });
 
 test('ответ без отчёта — ошибка, а не пустой успех', async () => {

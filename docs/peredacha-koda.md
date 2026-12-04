@@ -253,7 +253,7 @@ Google Таблица «Настройки»              Маркетплейс
 | `GET /api/v1/supplier/orders?dateFrom=…&flag=0` | статистика | Заказы ВБ FBO |
 | `GET /api/v1/supplier/sales?dateFrom=…&flag=0` | статистика | признак выкупа |
 | `POST /api/analytics/v1/stocks-report/wb-warehouses` | аналитика | FBO остатки ВБ |
-| `GET /api/v1/analytics/goods-return?dateFrom=…&dateTo=…` | аналитика | FBS Возвраты |
+| `GET /api/analytics/v1/item-returns?dateFrom=…&dateTo=…&status=…&limit=…&offset=…` | аналитика | FBS Возвраты |
 | `POST /api/analytics/v1/order-feed` | аналитика | WB заказы проверка |
 | `GET /api/v3/warehouses` | маркетплейс | склады FBS |
 | `POST /api/v3/stocks/{складID}` | маркетплейс | FBS остатки ВБ |
